@@ -1,8 +1,8 @@
 // Weather station firmware, weather network protocol 1.0.
-// Step 8: without a configuration, the station opens its access point "station-xxxxxx" and serves
+// Step 9: without a configuration, the station opens its access point "station-xxxxxx" and serves
 // its setup form. With one, it joins the Wi-Fi, then the hub's MQTT broker, announces itself
-// online and asks to join the network, repeating the request every 30 s. Messages from the hub are
-// printed. If the Wi-Fi (30 s) or a hub never reached since boot (60 s) cannot be joined, the
+// online and asks to join the network, repeating the request every 30 s until the hub decides:
+// accepted, refused, suspended, or deleted (which starts a new request). If the Wi-Fi (30 s) or a hub never reached since boot (60 s) cannot be joined, the
 // setup form reopens with the saved values and the reason.
 // A short press is reported; holding the button 5 s wipes all stored data and restarts.
 
@@ -54,7 +54,8 @@ unsigned long chaserStepStart = 0;
 
 unsigned long restartAt = 0;  // 0 means no restart planned
 
-enum StationState { SETUP, CONNECTING, PENDING };
+// The admission decision is never saved: the hub's retained message brings it back at each connection.
+enum StationState { SETUP, CONNECTING, PENDING, ACCEPTED, REFUSED, SUSPENDED };
 StationState state = SETUP;
 unsigned long stateSince = 0;
 
@@ -242,9 +243,18 @@ void updateLeds() {
       setAllLeds((now / period) % 2 == 0);
       break;
     }
-    case PENDING: {
-      bool on = (now / PENDING_BLINK_MS) % 2 == 0;
+    // Until the range LEDs take over (later step): greens blink = pending, greens on = accepted,
+    // reds blink = refused or suspended.
+    case PENDING:
+    case ACCEPTED: {
+      bool on = state == ACCEPTED || (now / PENDING_BLINK_MS) % 2 == 0;
       for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], (on && (i == 1 || i == 4)) ? HIGH : LOW);
+      break;
+    }
+    case REFUSED:
+    case SUSPENDED: {
+      bool on = (now / PENDING_BLINK_MS) % 2 == 0;
+      for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], (on && (i == 2 || i == 5)) ? HIGH : LOW);
       break;
     }
   }
@@ -455,8 +465,48 @@ void reopenSetup(const String &notice) {
   startAccessPoint();
 }
 
+void sendRequest();
+
+void ignoreMessage(const char *leaf, const char *why) {
+  Serial.printf("Ignored message on %s: %s\n", leaf, why);
+}
+
+void handleAdmission(JsonDocument &message) {
+  // Spec: a message has all its fields and only them; anything else is ignored.
+  if (!message.is<JsonObject>() || message.size() != 1 || !message["status"].is<const char *>()) {
+    ignoreMessage("admission", "expected exactly one text field \"status\"");
+    return;
+  }
+  String status = message["status"].as<const char *>();
+  if (status == "accepted") {
+    state = ACCEPTED;
+  } else if (status == "refused") {
+    state = REFUSED;
+  } else if (status == "suspended") {
+    state = SUSPENDED;
+  } else if (status == "deleted") {
+    Serial.println("Admission: deleted. Forgetting the decision and asking again.");
+    state = PENDING;
+    sendRequest();
+    return;
+  } else {
+    ignoreMessage("admission", "unknown status");
+    return;
+  }
+  Serial.printf("Admission: %s\n", status.c_str());
+}
+
 void onHubMessage(char *topicName, byte *payload, unsigned int length) {
-  Serial.printf("From hub on %s: %.*s\n", topicName, length, (const char *)payload);
+  String leaf = String(topicName).substring(topic("").length());
+  Serial.printf("From hub on %s: %.*s\n", leaf.c_str(), length, (const char *)payload);
+  // An empty message is how the hub clears a retained one: nothing to do.
+  if (length == 0) return;
+  JsonDocument message;
+  if (deserializeJson(message, payload, length) != DeserializationError::Ok) {
+    ignoreMessage(leaf.c_str(), "not valid JSON");
+    return;
+  }
+  if (leaf == "admission") handleAdmission(message);
 }
 
 void sendRequest() {
