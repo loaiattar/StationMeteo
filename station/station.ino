@@ -1,10 +1,13 @@
 // Weather station firmware, weather network protocol 1.0.
-// Step 9: without a configuration, the station opens its access point "station-xxxxxx" and serves
-// its setup form. With one, it joins the Wi-Fi, then the hub's MQTT broker, announces itself
-// online and asks to join the network, repeating the request every 30 s until the hub decides:
-// accepted, refused, suspended, or deleted (which starts a new request). If the Wi-Fi (30 s) or a hub never reached since boot (60 s) cannot be joined, the
-// setup form reopens with the saved values and the reason.
-// A short press is reported; holding the button 5 s wipes all stored data and restarts.
+// Without a configuration, the station opens its access point "station-xxxxxx" and serves its
+// setup form. With one, it joins the Wi-Fi, then the hub's MQTT broker, announces itself online
+// and asks to join, repeating the request every 30 s until the hub decides. If the Wi-Fi (30 s) or
+// a hub never reached since boot (60 s) cannot be joined, the setup form reopens with the saved
+// values and the reason.
+// It reads the DHT22 every interval_s, lights one temperature and one humidity range LED, and
+// publishes the reading only when accepted and when the time (NTP) is known. The hub can change
+// name, location and interval, and order "identify" or "reset".
+// Short press: measure now. Hold 5 s: wipe everything and restart as a new station.
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -12,13 +15,17 @@
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <DHTesp.h>
 #include <esp_mac.h>
+#include <time.h>
 #include <nvs_flash.h>
 
 // Temperature blue, green, red, then humidity blue, green, red.
 // This is also the order in which the LEDs fill up while the button is held.
 const int LED_PINS[6] = {14, 12, 32, 4, 18, 16};
 const int BUTTON_PIN = 27;  // other leg to GND, so pressed reads LOW
+// The TP names a DHT11; this station has a DHT22, which the same library reads.
+const int DHT_PIN = 25;
 
 const unsigned long DEBOUNCE_MS = 30;
 const unsigned long SHORT_PRESS_MAX_MS = 1000;  // longer than this is a reset attempt, not a press
@@ -27,6 +34,19 @@ const unsigned long CHASER_STEP_MS = 300;
 const unsigned long CONNECTING_BLINK_MS = 250;
 const unsigned long HUB_CONNECTING_BLINK_MS = 1000;
 const unsigned long PENDING_BLINK_MS = 1000;
+const unsigned long BLOCKED_FLASH_PERIOD_MS = 2000;  // refused or suspended: a short flash
+const unsigned long BLOCKED_FLASH_ON_MS = 200;
+const unsigned long FAILED_FLASH_PERIOD_MS = 1000;   // failed reading: all six flash
+const unsigned long FAILED_FLASH_ON_MS = 100;
+const unsigned long IDENTIFY_MS = 10000;
+const unsigned long IDENTIFY_BLINK_MS = 200;
+const unsigned long SENSOR_MIN_GAP_MS = 2000;  // the DHT22 fails when read more often than this
+const unsigned long FIRST_READING_AFTER_MS = 2500;  // the DHT22 needs about 2 s after power-on
+const uint16_t DEFAULT_INTERVAL_S = 60;  // until the hub sends a config
+const uint16_t MIN_INTERVAL_S = 5;
+const uint16_t MAX_INTERVAL_S = 3600;
+// 2026-01-01T00:00:00Z. Without NTP the clock starts in 1970, so anything earlier means "unknown".
+const time_t EARLIEST_VALID_TIME = 1767225600;
 const unsigned long WIFI_JOIN_TIMEOUT_MS = 30000;
 // A hub that was never reached since boot is probably a wrong address: after this long, the setup
 // form reopens. A hub that was reached once and is lost is retried forever (it may be restarting).
@@ -66,6 +86,7 @@ struct Config {
   uint16_t hubPort;
   String stationName;
   String location;
+  uint16_t intervalS;
 };
 
 Config savedConfig;
@@ -73,6 +94,22 @@ bool hasSavedConfig = false;
 String setupNotice;  // why the setup page reopened, shown at the top of the form
 uint8_t wifiFailReason = 0;      // clearest reason the Wi-Fi gave during this attempt, for the form
 bool wifiReasonPrinted[256];     // reasons already printed during this attempt
+
+DHTesp dht;
+
+// Values are kept rounded to a tenth: the protocol publishes them that way and the range LEDs are
+// computed on the rounded value.
+struct Reading {
+  bool valid;
+  float temperature;
+  float humidity;
+};
+Reading lastReading = {false, 0, 0};
+bool hasReading = false;
+unsigned long lastSensorRead = 0;
+unsigned long lastScheduledMeasure = 0;
+unsigned long identifyUntil = 0;  // 0 means not identifying
+bool timeAnnounced = false;
 
 char stationId[13];  // Wi-Fi station MAC in lowercase hex: the station's permanent identity
 
@@ -177,8 +214,61 @@ void factoryReset() {
   ESP.restart();
 }
 
+// Returns 0, 1 or 2 for the blue, green or red LED.
+int rangeIndex(float value, float greenFrom, float redFrom) {
+  if (value < greenFrom) return 0;
+  if (value < redFrom) return 1;
+  return 2;
+}
+
+void publishMeasurement() {
+  if (!lastReading.valid) {
+    Serial.println("  not published: failed reading");
+    return;
+  }
+  time_t now = time(nullptr);
+  if (now < EARLIEST_VALID_TIME) {
+    Serial.println("  not published: time not received from NTP yet");
+    return;
+  }
+  char timestamp[21];
+  strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
+  // Written by hand rather than with ArduinoJson, which would print 23.5 as 23.5000000001.
+  char body[200];
+  int length = snprintf(body, sizeof(body), "{\"temperature_c\":%.1f,\"humidity_pct\":%.1f,\"timestamp\":\"%s\"}",
+                        lastReading.temperature, lastReading.humidity, timestamp);
+  mqtt.publish(topic("measurements").c_str(), (const uint8_t *)body, length, false);
+  Serial.printf("  published: %s\n", body);
+}
+
+void measure() {
+  unsigned long now = millis();
+  // A short press right after a reading reuses it: reading again so soon would fail.
+  if (!hasReading || now - lastSensorRead >= SENSOR_MIN_GAP_MS) {
+    TempAndHumidity raw = dht.getTempAndHumidity();
+    lastSensorRead = now;
+    hasReading = true;
+    float temperature = roundf(raw.temperature * 10) / 10;
+    float humidity = roundf(raw.humidity * 10) / 10;
+    bool valid = dht.getStatus() == DHTesp::ERROR_NONE && !isnan(temperature) && !isnan(humidity) &&
+                 temperature >= -20 && temperature <= 60 && humidity >= 0 && humidity <= 100;
+    lastReading = {valid, temperature, humidity};
+    if (valid) {
+      Serial.printf("Reading: %.1f C, %.1f %%\n", temperature, humidity);
+    } else {
+      Serial.printf("Reading failed (%s): check the sensor wires on GPIO %d.\n", dht.getStatusString(), DHT_PIN);
+    }
+  }
+  if (state == ACCEPTED) publishMeasurement();
+}
+
 void onShortPress() {
-  Serial.println("Short press: measure now (measuring comes in a later step).");
+  if (state == SETUP) {
+    Serial.println("Short press: no measurement while the setup page is open.");
+    return;
+  }
+  Serial.println("Short press: measuring now.");
+  measure();
 }
 
 void handleButton() {
@@ -222,13 +312,42 @@ void handleButton() {
   }
 }
 
-// The reset warning takes over the LEDs while it runs; otherwise they show the station state.
+// Once connected, the two range LEDs show the last reading, and how they are lit shows the state:
+// steady = accepted, slow blink = pending, short flash = refused or suspended.
+void showRanges(unsigned long now) {
+  if (!hasReading) {
+    setAllLeds(false);
+    return;
+  }
+  if (!lastReading.valid) {
+    setAllLeds(now % FAILED_FLASH_PERIOD_MS < FAILED_FLASH_ON_MS);
+    return;
+  }
+  bool on;
+  if (state == ACCEPTED) on = true;
+  else if (state == PENDING) on = (now / PENDING_BLINK_MS) % 2 == 0;
+  else on = now % BLOCKED_FLASH_PERIOD_MS < BLOCKED_FLASH_ON_MS;
+  int temperatureLed = rangeIndex(lastReading.temperature, 15, 25);
+  int humidityLed = 3 + rangeIndex(lastReading.humidity, 40, 60);
+  for (int i = 0; i < 6; i++) {
+    digitalWrite(LED_PINS[i], (on && (i == temperatureLed || i == humidityLed)) ? HIGH : LOW);
+  }
+}
+
+// Priority: reset warning, then identify, then the station state.
 void updateLeds() {
+  unsigned long now = millis();
   if (warningLedsShown > 0) {
     showFirstLeds(warningLedsShown);
     return;
   }
-  unsigned long now = millis();
+  if (identifyUntil) {
+    if ((long)(identifyUntil - now) > 0) {
+      setAllLeds((now / IDENTIFY_BLINK_MS) % 2 == 0);
+      return;
+    }
+    identifyUntil = 0;
+  }
   switch (state) {
     case SETUP:
       if (now - chaserStepStart >= CHASER_STEP_MS) {
@@ -243,20 +362,12 @@ void updateLeds() {
       setAllLeds((now / period) % 2 == 0);
       break;
     }
-    // Until the range LEDs take over (later step): greens blink = pending, greens on = accepted,
-    // reds blink = refused or suspended.
     case PENDING:
-    case ACCEPTED: {
-      bool on = state == ACCEPTED || (now / PENDING_BLINK_MS) % 2 == 0;
-      for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], (on && (i == 1 || i == 4)) ? HIGH : LOW);
-      break;
-    }
+    case ACCEPTED:
     case REFUSED:
-    case SUSPENDED: {
-      bool on = (now / PENDING_BLINK_MS) % 2 == 0;
-      for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], (on && (i == 2 || i == 5)) ? HIGH : LOW);
+    case SUSPENDED:
+      showRanges(now);
       break;
-    }
   }
 }
 
@@ -409,6 +520,7 @@ bool loadConfig(Config &config) {
     config.hubPort = storage.getUShort("hub_port");
     config.stationName = storage.getString("name");
     config.location = storage.getString("location");
+    config.intervalS = storage.getUShort("interval_s", DEFAULT_INTERVAL_S);
   }
   storage.end();
   return complete;
@@ -496,6 +608,60 @@ void handleAdmission(JsonDocument &message) {
   Serial.printf("Admission: %s\n", status.c_str());
 }
 
+// Protocol 1.0: 1 to 32 bytes, no line break.
+bool isValidText(const String &text) {
+  return text.length() >= 1 && text.length() <= MAX_TEXT_BYTES && text.indexOf('\n') < 0 && text.indexOf('\r') < 0;
+}
+
+void handleConfig(JsonDocument &message) {
+  if (!message.is<JsonObject>() || message.size() != 3 || !message["name"].is<const char *>() ||
+      !message["location"].is<const char *>() || !message["interval_s"].is<int>()) {
+    ignoreMessage("config", "expected exactly \"name\", \"location\" (text) and \"interval_s\" (whole number)");
+    return;
+  }
+  String name = message["name"].as<const char *>();
+  String location = message["location"].as<const char *>();
+  int interval = message["interval_s"];
+  if (!isValidText(name) || !isValidText(location)) {
+    ignoreMessage("config", "name and location must be 1 to 32 bytes without line breaks");
+    return;
+  }
+  if (interval < MIN_INTERVAL_S || interval > MAX_INTERVAL_S) {
+    ignoreMessage("config", "interval_s must be from 5 to 3600");
+    return;
+  }
+  // The hub sends its retained config at every connection: flash is only written on a real change.
+  if (name == savedConfig.stationName && location == savedConfig.location && interval == savedConfig.intervalS) return;
+  savedConfig.stationName = name;
+  savedConfig.location = location;
+  savedConfig.intervalS = interval;
+  Preferences storage;
+  storage.begin("config", false);
+  storage.putString("name", name);
+  storage.putString("location", location);
+  storage.putUShort("interval_s", interval);
+  storage.end();
+  Serial.printf("Config applied and saved: name \"%s\", location \"%s\", every %d s\n",
+                name.c_str(), location.c_str(), interval);
+}
+
+void handleCommand(JsonDocument &message) {
+  if (!message.is<JsonObject>() || message.size() != 1 || !message["command"].is<const char *>()) {
+    ignoreMessage("command", "expected exactly one text field \"command\"");
+    return;
+  }
+  String command = message["command"].as<const char *>();
+  if (command == "identify") {
+    Serial.println("Command: identify, all LEDs blink for 10 s.");
+    identifyUntil = millis() + IDENTIFY_MS;
+  } else if (command == "reset") {
+    Serial.println("Command: reset.");
+    factoryReset();
+  } else {
+    ignoreMessage("command", "unknown command");
+  }
+}
+
 void onHubMessage(char *topicName, byte *payload, unsigned int length) {
   String leaf = String(topicName).substring(topic("").length());
   Serial.printf("From hub on %s: %.*s\n", leaf.c_str(), length, (const char *)payload);
@@ -507,6 +673,8 @@ void onHubMessage(char *topicName, byte *payload, unsigned int length) {
     return;
   }
   if (leaf == "admission") handleAdmission(message);
+  else if (leaf == "config") handleConfig(message);
+  else if (leaf == "command") handleCommand(message);
 }
 
 void sendRequest() {
@@ -555,6 +723,8 @@ void followNetwork() {
   }
   if (!wifiWasUp) {
     Serial.printf("Wi-Fi joined, station address %s\n", WiFi.localIP().toString().c_str());
+    // The hub comes first: WIFI_Events blocks NTP to the Internet (protocol 1.0).
+    configTime(0, 0, savedConfig.hubHost.c_str(), "pool.ntp.org");
     wifiWasUp = true;
     hubSearchSince = now;
     lastHubAttempt = now - HUB_RETRY_MS;  // first attempt right away
@@ -617,17 +787,39 @@ void startAccessPoint() {
   stateSince = millis();
 }
 
+void announceTimeOnce() {
+  time_t now = time(nullptr);
+  if (timeAnnounced || now < EARLIEST_VALID_TIME) return;
+  timeAnnounced = true;
+  char timestamp[21];
+  strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
+  Serial.printf("Time from NTP: %s\n", timestamp);
+}
+
+// A short press measures in between without moving this schedule.
+void followMeasurements() {
+  unsigned long now = millis();
+  if (!hasReading) {
+    if (now < FIRST_READING_AFTER_MS) return;
+  } else if (now - lastScheduledMeasure < (unsigned long)savedConfig.intervalS * 1000) {
+    return;
+  }
+  lastScheduledMeasure = now;
+  measure();
+}
+
 void setup() {
   Serial.begin(115200);
   for (int pin : LED_PINS) pinMode(pin, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  dht.setup(DHT_PIN, DHTesp::DHT22);
   readStationId();
   Serial.printf("\nStation %s started. Short press: measure. Hold 5 s: reset.\n", stationId);
   hasSavedConfig = loadConfig(savedConfig);
   if (hasSavedConfig) {
-    Serial.printf("Configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\"\n",
+    Serial.printf("Configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\", every %u s\n",
                   savedConfig.wifiSsid.c_str(), savedConfig.hubHost.c_str(), savedConfig.hubPort,
-                  savedConfig.stationName.c_str(), savedConfig.location.c_str());
+                  savedConfig.stationName.c_str(), savedConfig.location.c_str(), savedConfig.intervalS);
     mqtt.setServer(savedConfig.hubHost.c_str(), savedConfig.hubPort);
     mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
     mqtt.setBufferSize(300);  // topic + 200-byte message + MQTT header; the default 256 is too small
@@ -647,6 +839,8 @@ void loop() {
     followSetup();
   } else {
     followNetwork();
+    followMeasurements();
+    announceTimeOnce();
   }
   if (restartAt && (long)(millis() - restartAt) >= 0) ESP.restart();
 }
