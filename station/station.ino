@@ -1,15 +1,18 @@
-// Weather station firmware.
-// Step 7: at boot, a saved configuration makes the station join that Wi-Fi (all LEDs blink fast
-// while it tries, slowly once joined). Without one, it opens its own access point, runs a slow LED
-// chaser and serves its configuration form at 192.168.4.1; the form is checked, saved, and the
-// station restarts. If the Wi-Fi cannot be joined in 30 s, the form reopens with the saved values
-// and the reason; with no phone on it for 3 min, the station restarts to try the Wi-Fi again.
+// Weather station firmware, weather network protocol 1.0.
+// Step 8: without a configuration, the station opens its access point "station-xxxxxx" and serves
+// its setup form. With one, it joins the Wi-Fi, then the hub's MQTT broker, announces itself
+// online and asks to join the network, repeating the request every 30 s. Messages from the hub are
+// printed. If the Wi-Fi (30 s) or a hub never reached since boot (60 s) cannot be joined, the
+// setup form reopens with the saved values and the reason.
 // A short press is reported; holding the button 5 s wipes all stored data and restarts.
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <esp_mac.h>
 #include <nvs_flash.h>
 
 // Temperature blue, green, red, then humidity blue, green, red.
@@ -22,8 +25,19 @@ const unsigned long SHORT_PRESS_MAX_MS = 1000;  // longer than this is a reset a
 const unsigned long RESET_HOLD_MS = 5000;
 const unsigned long CHASER_STEP_MS = 300;
 const unsigned long CONNECTING_BLINK_MS = 250;
-const unsigned long WIFI_JOINED_BLINK_MS = 1000;
+const unsigned long HUB_CONNECTING_BLINK_MS = 1000;
+const unsigned long PENDING_BLINK_MS = 1000;
 const unsigned long WIFI_JOIN_TIMEOUT_MS = 30000;
+// A hub that was never reached since boot is probably a wrong address: after this long, the setup
+// form reopens. A hub that was reached once and is lost is retried forever (it may be restarting).
+const unsigned long HUB_FIRST_CONTACT_TIMEOUT_MS = 60000;
+const unsigned long HUB_RETRY_MS = 5000;
+const unsigned long REQUEST_REPEAT_MS = 30000;
+const uint16_t MQTT_KEEPALIVE_S = 15;
+const size_t MAX_TEXT_BYTES = 32;  // name and location, protocol 1.0
+const char *PROTOCOL_VERSION = "1.0";
+const char *ONLINE_MESSAGE = "{\"state\":\"online\"}";
+const char *OFFLINE_MESSAGE = "{\"state\":\"offline\"}";
 // A Wi-Fi that was only down for a while (router restarting) must not leave the station stuck on
 // its setup page: with no phone connected for this long, it restarts and tries again.
 const unsigned long SETUP_IDLE_RETRY_MS = 180000;
@@ -40,7 +54,7 @@ unsigned long chaserStepStart = 0;
 
 unsigned long restartAt = 0;  // 0 means no restart planned
 
-enum StationState { SETUP, CONNECTING, WIFI_JOINED };
+enum StationState { SETUP, CONNECTING, PENDING };
 StationState state = SETUP;
 unsigned long stateSince = 0;
 
@@ -58,6 +72,20 @@ bool hasSavedConfig = false;
 String setupNotice;  // why the setup page reopened, shown at the top of the form
 uint8_t wifiFailReason = 0;      // clearest reason the Wi-Fi gave during this attempt, for the form
 bool wifiReasonPrinted[256];     // reasons already printed during this attempt
+
+char stationId[13];  // Wi-Fi station MAC in lowercase hex: the station's permanent identity
+
+WiFiClient network;
+PubSubClient mqtt(network);
+bool wifiWasUp = false;
+bool hubEverReached = false;
+unsigned long hubSearchSince = 0;
+unsigned long lastHubAttempt = 0;
+unsigned long lastRequestAt = 0;
+
+String topic(const char *leaf) {
+  return String("weather/stations/") + stationId + "/" + leaf;
+}
 
 WebServer server(80);
 // Answers every name lookup with the station's address, so the phone opens the form by itself
@@ -136,6 +164,11 @@ void showFirstLeds(int count) {
 
 void factoryReset() {
   Serial.println("Reset: erasing all stored data and restarting.");
+  // Said explicitly: the Last Will only fires when the hub notices the silence, up to 1.5 keepalives later.
+  if (mqtt.connected()) {
+    mqtt.publish(topic("availability").c_str(), OFFLINE_MESSAGE, true);
+    mqtt.disconnect();
+  }
   // Erases the whole NVS partition, so Wi-Fi settings saved by any library go too, not only ours.
   nvs_flash_erase();
   nvs_flash_init();
@@ -203,24 +236,30 @@ void updateLeds() {
       }
       for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], i == chaserLed ? HIGH : LOW);
       break;
-    case CONNECTING:
-      setAllLeds((now / CONNECTING_BLINK_MS) % 2 == 0);
+    case CONNECTING: {
+      // Fast while looking for the Wi-Fi, slow once on it and looking for the hub.
+      unsigned long period = WiFi.status() == WL_CONNECTED ? HUB_CONNECTING_BLINK_MS : CONNECTING_BLINK_MS;
+      setAllLeds((now / period) % 2 == 0);
       break;
-    case WIFI_JOINED:
-      // Still connecting in the TP's sense: the hub is joined in a later step.
-      setAllLeds((now / WIFI_JOINED_BLINK_MS) % 2 == 0);
+    }
+    case PENDING: {
+      bool on = (now / PENDING_BLINK_MS) % 2 == 0;
+      for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], (on && (i == 1 || i == 4)) ? HIGH : LOW);
       break;
+    }
   }
 }
 
-// The last 3 bytes of the factory MAC address make the name unique to this board.
+// The spec takes the Wi-Fi station MAC, not the access point one (which differs by its last byte).
+void readStationId() {
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  snprintf(stationId, sizeof(stationId), "%02x%02x%02x%02x%02x%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 String accessPointName() {
-  uint64_t mac = ESP.getEfuseMac();
-  // getEfuseMac() returns the bytes in reverse order: byte 0 of the MAC is the lowest.
-  char name[32];
-  snprintf(name, sizeof(name), "meteo-station-%02X%02X%02X",
-           (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
-  return String(name);
+  return String("station-") + (stationId + 6);
 }
 
 // Values typed by the user go back into the page; escaping stops a quote or "<" from breaking the
@@ -286,7 +325,14 @@ String validate(const Config &values) {
   if (values.hubHost.isEmpty()) return "Hub address is empty: type the address shown by the hub team.";
   if (values.hubPort == 0) return "Hub port must be a whole number from 1 to 65535, for example 1883.";
   if (values.stationName.isEmpty()) return "Station name is empty: give this station a name.";
+  // length() counts bytes, which is what the protocol limits.
+  if (values.stationName.length() > MAX_TEXT_BYTES) {
+    return "Station name is too long: at most 32 bytes, and an accented letter counts as 2.";
+  }
   if (values.location.isEmpty()) return "Location is empty: say where the station is, for example room-2.";
+  if (values.location.length() > MAX_TEXT_BYTES) {
+    return "Location is too long: at most 32 bytes, and an accented letter counts as 2.";
+  }
   return "";
 }
 
@@ -401,24 +447,86 @@ void startWifi(const Config &config) {
 
 void startAccessPoint();
 
-void reopenSetup() {
-  String reason = wifiFailReason ? wifiReasonText(wifiFailReason) : "no answer from the network";
-  setupNotice = "Could not join \"" + savedConfig.wifiSsid + "\" (" + reason + "). Correct the settings and save.";
-  Serial.printf("Wi-Fi not joined in %lu s: reopening the setup page.\n", WIFI_JOIN_TIMEOUT_MS / 1000);
+void reopenSetup(const String &notice) {
+  setupNotice = notice;
+  Serial.printf("%s Reopening the setup page.\n", notice.c_str());
+  mqtt.disconnect();
   WiFi.disconnect(true);
   startAccessPoint();
 }
 
-void followWifi() {
-  bool connected = WiFi.status() == WL_CONNECTED;
-  if (state == CONNECTING && connected) {
+void onHubMessage(char *topicName, byte *payload, unsigned int length) {
+  Serial.printf("From hub on %s: %.*s\n", topicName, length, (const char *)payload);
+}
+
+void sendRequest() {
+  JsonDocument request;
+  request["protocol"] = PROTOCOL_VERSION;
+  request["name"] = savedConfig.stationName;
+  request["location"] = savedConfig.location;
+  char body[200];
+  size_t length = serializeJson(request, body, sizeof(body));
+  mqtt.publish(topic("request").c_str(), (const uint8_t *)body, length, false);
+  lastRequestAt = millis();
+  Serial.printf("Join request sent: %s\n", body);
+}
+
+// Order fixed by the spec: subscriptions before "online", and config before admission, so that a
+// retained config is already applied when the retained decision arrives.
+void connectToHub() {
+  Serial.printf("Connecting to hub %s:%u as %s...\n", savedConfig.hubHost.c_str(), savedConfig.hubPort, stationId);
+  String availability = topic("availability");
+  if (!mqtt.connect(stationId, nullptr, nullptr, availability.c_str(), 0, true, OFFLINE_MESSAGE, true)) {
+    Serial.printf("Hub not reached (MQTT state %d), retrying in %lu s.\n", mqtt.state(), HUB_RETRY_MS / 1000);
+    return;
+  }
+  hubEverReached = true;
+  mqtt.subscribe(topic("config").c_str(), 1);
+  mqtt.subscribe(topic("admission").c_str(), 1);
+  mqtt.subscribe(topic("command").c_str(), 1);
+  mqtt.publish(availability.c_str(), ONLINE_MESSAGE, true);
+  Serial.println("Hub connected, station online.");
+  state = PENDING;
+  sendRequest();
+}
+
+void followNetwork() {
+  unsigned long now = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiWasUp) {
+      Serial.println("Wi-Fi lost, trying to join again.");
+      wifiWasUp = false;
+      startWifiAttempt();
+    } else if (now - stateSince >= WIFI_JOIN_TIMEOUT_MS) {
+      String reason = wifiFailReason ? wifiReasonText(wifiFailReason) : "no answer from the network";
+      reopenSetup("Could not join \"" + savedConfig.wifiSsid + "\" (" + reason + "). Correct the settings and save.");
+    }
+    return;
+  }
+  if (!wifiWasUp) {
     Serial.printf("Wi-Fi joined, station address %s\n", WiFi.localIP().toString().c_str());
-    state = WIFI_JOINED;
-  } else if (state == CONNECTING && millis() - stateSince >= WIFI_JOIN_TIMEOUT_MS) {
-    reopenSetup();
-  } else if (state == WIFI_JOINED && !connected) {
-    Serial.println("Wi-Fi lost, trying to join again.");
-    startWifiAttempt();
+    wifiWasUp = true;
+    hubSearchSince = now;
+    lastHubAttempt = now - HUB_RETRY_MS;  // first attempt right away
+  }
+
+  if (mqtt.connected()) {
+    mqtt.loop();
+    if (state == PENDING && now - lastRequestAt >= REQUEST_REPEAT_MS) sendRequest();
+    return;
+  }
+  if (state != CONNECTING) {
+    Serial.println("Hub lost, retrying every 5 s.");
+    state = CONNECTING;
+  }
+  if (!hubEverReached && now - hubSearchSince >= HUB_FIRST_CONTACT_TIMEOUT_MS) {
+    reopenSetup("Could not reach the hub at " + savedConfig.hubHost + ":" + String(savedConfig.hubPort) +
+                ". Check the hub address and port, then save.");
+    return;
+  }
+  if (now - lastHubAttempt >= HUB_RETRY_MS) {
+    lastHubAttempt = now;
+    connectToHub();
   }
 }
 
@@ -463,12 +571,18 @@ void setup() {
   Serial.begin(115200);
   for (int pin : LED_PINS) pinMode(pin, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  Serial.println("\nStation started. Short press: measure. Hold 5 s: reset.");
+  readStationId();
+  Serial.printf("\nStation %s started. Short press: measure. Hold 5 s: reset.\n", stationId);
   hasSavedConfig = loadConfig(savedConfig);
   if (hasSavedConfig) {
     Serial.printf("Configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\"\n",
                   savedConfig.wifiSsid.c_str(), savedConfig.hubHost.c_str(), savedConfig.hubPort,
                   savedConfig.stationName.c_str(), savedConfig.location.c_str());
+    mqtt.setServer(savedConfig.hubHost.c_str(), savedConfig.hubPort);
+    mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
+    mqtt.setBufferSize(300);  // topic + 200-byte message + MQTT header; the default 256 is too small
+    mqtt.setSocketTimeout(2);  // keeps the LEDs and button alive while an absent hub is tried
+    mqtt.setCallback(onHubMessage);
     startWifi(savedConfig);
   } else {
     Serial.println("No configuration saved: opening the setup access point.");
@@ -482,7 +596,7 @@ void loop() {
   if (state == SETUP) {
     followSetup();
   } else {
-    followWifi();
+    followNetwork();
   }
   if (restartAt && (long)(millis() - restartAt) >= 0) ESP.restart();
 }
