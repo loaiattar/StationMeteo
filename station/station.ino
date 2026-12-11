@@ -1,7 +1,8 @@
 // Weather station firmware.
-// Step 5: with no configuration, the station opens its own Wi-Fi access point, runs a slow
-// LED chaser and serves its configuration form at 192.168.4.1. The form is checked, saved to
-// flash, and the station restarts.
+// Step 6: at boot, a saved configuration makes the station join that Wi-Fi (all LEDs blink
+// together while it tries). Without one, it opens its own access point, runs a slow LED chaser
+// and serves its configuration form at 192.168.4.1; the form is checked, saved, and the station
+// restarts.
 // A short press is reported; holding the button 5 s wipes all stored data and restarts.
 
 #include <WiFi.h>
@@ -19,6 +20,7 @@ const unsigned long DEBOUNCE_MS = 30;
 const unsigned long SHORT_PRESS_MAX_MS = 1000;  // longer than this is a reset attempt, not a press
 const unsigned long RESET_HOLD_MS = 5000;
 const unsigned long CHASER_STEP_MS = 300;
+const unsigned long CONNECTING_BLINK_MS = 250;
 const unsigned long RESTART_AFTER_SAVE_MS = 1000;  // lets the phone receive the "saved" page first
 
 bool buttonDown = false;
@@ -31,6 +33,9 @@ int chaserLed = 0;
 unsigned long chaserStepStart = 0;
 
 unsigned long restartAt = 0;  // 0 means no restart planned
+
+enum StationState { UNCONFIGURED, CONNECTING, WIFI_JOINED };
+StationState state = UNCONFIGURED;
 
 struct Config {
   String wifiSsid;
@@ -172,11 +177,22 @@ void updateLeds() {
     return;
   }
   unsigned long now = millis();
-  if (now - chaserStepStart >= CHASER_STEP_MS) {
-    chaserStepStart = now;
-    chaserLed = (chaserLed + 1) % 6;
+  switch (state) {
+    case UNCONFIGURED:
+      if (now - chaserStepStart >= CHASER_STEP_MS) {
+        chaserStepStart = now;
+        chaserLed = (chaserLed + 1) % 6;
+      }
+      for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], i == chaserLed ? HIGH : LOW);
+      break;
+    case CONNECTING:
+      setAllLeds((now / CONNECTING_BLINK_MS) % 2 == 0);
+      break;
+    case WIFI_JOINED:
+      // Stays dark until the hub states (pending, accepted...) get their own patterns.
+      setAllLeds(false);
+      break;
   }
-  for (int i = 0; i < 6; i++) digitalWrite(LED_PINS[i], i == chaserLed ? HIGH : LOW);
 }
 
 // The last 3 bytes of the factory MAC address make the name unique to this board.
@@ -298,19 +314,57 @@ void handleSave() {
   restartAt = millis() + RESTART_AFTER_SAVE_MS;
 }
 
-// Until step 6 uses it, the saved configuration is only printed, to prove it survived the restart.
-void printSavedConfig() {
+// Returns false when no complete configuration is stored (new station, or a save cut short).
+bool loadConfig(Config &config) {
   Preferences storage;
   storage.begin("config", true);
-  if (!storage.getBool("complete", false)) {
-    Serial.println("No saved configuration.");
-  } else {
-    Serial.printf("Saved configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\"\n",
-                  storage.getString("wifi_ssid").c_str(), storage.getString("hub_host").c_str(),
-                  storage.getUShort("hub_port"), storage.getString("name").c_str(),
-                  storage.getString("location").c_str());
+  bool complete = storage.getBool("complete", false);
+  if (complete) {
+    config.wifiSsid = storage.getString("wifi_ssid");
+    config.wifiPassword = storage.getString("wifi_pass");
+    config.hubHost = storage.getString("hub_host");
+    config.hubPort = storage.getUShort("hub_port");
+    config.stationName = storage.getString("name");
+    config.location = storage.getString("location");
   }
   storage.end();
+  return complete;
+}
+
+// The Wi-Fi driver retries on its own and fails the same way many times in a row; printing only
+// a changed reason keeps the serial monitor readable.
+void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
+  static uint8_t lastReason = 0;
+  uint8_t reason = info.wifi_sta_disconnected.reason;
+  if (reason == lastReason) return;
+  lastReason = reason;
+  const char *meaning = "";
+  if (reason == WIFI_REASON_NO_AP_FOUND) meaning = " (network not found: wrong name, or not on 2.4 GHz)";
+  else if (reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT) meaning = " (wrong password)";
+  Serial.printf("Wi-Fi refused, reason %u%s\n", reason, meaning);
+}
+
+void startWifi(const Config &config) {
+  // The configuration lives in our own storage; this stops the Wi-Fi library keeping a second
+  // copy of the password that a reset would also have to find.
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
+  Serial.printf("Joining Wi-Fi \"%s\"...\n", config.wifiSsid.c_str());
+  state = CONNECTING;
+}
+
+void followWifi() {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (state == CONNECTING && connected) {
+    Serial.printf("Wi-Fi joined, station address %s\n", WiFi.localIP().toString().c_str());
+    state = WIFI_JOINED;
+  } else if (state == WIFI_JOINED && !connected) {
+    Serial.println("Wi-Fi lost, trying to join again.");
+    state = CONNECTING;
+  }
 }
 
 // Phones test the connection by loading their own check pages; sending them to the form makes
@@ -340,14 +394,26 @@ void setup() {
   for (int pin : LED_PINS) pinMode(pin, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.println("\nStation started. Short press: measure. Hold 5 s: reset.");
-  printSavedConfig();
-  startAccessPoint();
+  Config config;
+  if (loadConfig(config)) {
+    Serial.printf("Configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\"\n",
+                  config.wifiSsid.c_str(), config.hubHost.c_str(), config.hubPort,
+                  config.stationName.c_str(), config.location.c_str());
+    startWifi(config);
+  } else {
+    Serial.println("No configuration saved: opening the setup access point.");
+    startAccessPoint();
+  }
 }
 
 void loop() {
   handleButton();
   updateLeds();
-  dns.processNextRequest();
-  server.handleClient();
+  if (state == UNCONFIGURED) {
+    dns.processNextRequest();
+    server.handleClient();
+  } else {
+    followWifi();
+  }
   if (restartAt && (long)(millis() - restartAt) >= 0) ESP.restart();
 }
