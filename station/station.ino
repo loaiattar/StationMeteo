@@ -1,8 +1,9 @@
 // Weather station firmware.
-// Step 6: at boot, a saved configuration makes the station join that Wi-Fi (all LEDs blink
-// together while it tries). Without one, it opens its own access point, runs a slow LED chaser
-// and serves its configuration form at 192.168.4.1; the form is checked, saved, and the station
-// restarts.
+// Step 7: at boot, a saved configuration makes the station join that Wi-Fi (all LEDs blink fast
+// while it tries, slowly once joined). Without one, it opens its own access point, runs a slow LED
+// chaser and serves its configuration form at 192.168.4.1; the form is checked, saved, and the
+// station restarts. If the Wi-Fi cannot be joined in 30 s, the form reopens with the saved values
+// and the reason; with no phone on it for 3 min, the station restarts to try the Wi-Fi again.
 // A short press is reported; holding the button 5 s wipes all stored data and restarts.
 
 #include <WiFi.h>
@@ -21,6 +22,11 @@ const unsigned long SHORT_PRESS_MAX_MS = 1000;  // longer than this is a reset a
 const unsigned long RESET_HOLD_MS = 5000;
 const unsigned long CHASER_STEP_MS = 300;
 const unsigned long CONNECTING_BLINK_MS = 250;
+const unsigned long WIFI_JOINED_BLINK_MS = 1000;
+const unsigned long WIFI_JOIN_TIMEOUT_MS = 30000;
+// A Wi-Fi that was only down for a while (router restarting) must not leave the station stuck on
+// its setup page: with no phone connected for this long, it restarts and tries again.
+const unsigned long SETUP_IDLE_RETRY_MS = 180000;
 const unsigned long RESTART_AFTER_SAVE_MS = 1000;  // lets the phone receive the "saved" page first
 
 bool buttonDown = false;
@@ -34,8 +40,9 @@ unsigned long chaserStepStart = 0;
 
 unsigned long restartAt = 0;  // 0 means no restart planned
 
-enum StationState { UNCONFIGURED, CONNECTING, WIFI_JOINED };
-StationState state = UNCONFIGURED;
+enum StationState { SETUP, CONNECTING, WIFI_JOINED };
+StationState state = SETUP;
+unsigned long stateSince = 0;
 
 struct Config {
   String wifiSsid;
@@ -45,6 +52,12 @@ struct Config {
   String stationName;
   String location;
 };
+
+Config savedConfig;
+bool hasSavedConfig = false;
+String setupNotice;  // why the setup page reopened, shown at the top of the form
+uint8_t wifiFailReason = 0;      // clearest reason the Wi-Fi gave during this attempt, for the form
+bool wifiReasonPrinted[256];     // reasons already printed during this attempt
 
 WebServer server(80);
 // Answers every name lookup with the station's address, so the phone opens the form by itself
@@ -64,6 +77,9 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
   p { margin: 0 0 1.25rem; color: #444; }
   .error { color: #a00; font-weight: 600; border-left: 4px solid #a00; padding-left: 0.6rem; }
+  .hint { display: block; color: #444; font-size: 0.9rem; margin-top: 0.3rem; }
+  .show { display: flex; align-items: center; gap: 0.5rem; font-weight: 400; margin-top: 0.5rem; }
+  .show input { width: auto; }
   label { display: block; font-weight: 600; margin: 1rem 0 0.3rem; }
   input { box-sizing: border-box; width: 100%; font-size: 16px; padding: 0.7rem; border: 1px solid #888; border-radius: 4px; }
   button { width: 100%; margin-top: 1.5rem; padding: 0.9rem; font-size: 1rem; font-weight: 600; color: #fff; background: #111; border: 0; border-radius: 4px; }
@@ -79,6 +95,8 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   <input id="wifi_ssid" name="wifi_ssid" value="%WIFI_SSID%" autocapitalize="off" autocorrect="off" required>
   <label for="wifi_password">Wi-Fi password</label>
   <input id="wifi_password" name="wifi_password" type="password" value="%WIFI_PASSWORD%">
+  %PASSWORD_HINT%
+  <label class="show"><input type="checkbox" onclick="wifi_password.type = this.checked ? 'text' : 'password'">Show password</label>
   <label for="hub_host">Hub address</label>
   <input id="hub_host" name="hub_host" value="%HUB_HOST%" autocapitalize="off" autocorrect="off" required>
   <label for="hub_port">Hub port</label>
@@ -178,7 +196,7 @@ void updateLeds() {
   }
   unsigned long now = millis();
   switch (state) {
-    case UNCONFIGURED:
+    case SETUP:
       if (now - chaserStepStart >= CHASER_STEP_MS) {
         chaserStepStart = now;
         chaserLed = (chaserLed + 1) % 6;
@@ -189,8 +207,8 @@ void updateLeds() {
       setAllLeds((now / CONNECTING_BLINK_MS) % 2 == 0);
       break;
     case WIFI_JOINED:
-      // Stays dark until the hub states (pending, accepted...) get their own patterns.
-      setAllLeds(false);
+      // Still connecting in the TP's sense: the hub is joined in a later step.
+      setAllLeds((now / WIFI_JOINED_BLINK_MS) % 2 == 0);
       break;
   }
 }
@@ -222,22 +240,29 @@ String htmlEscape(const String &text) {
   return out;
 }
 
-void sendConfigPage(const Config &values, const String &error) {
+void sendConfigPage(const Config &values, const String &error, int status) {
   String page = FPSTR(CONFIG_PAGE);
   page.replace("%NAME%", accessPointName());
   page.replace("%ERROR%", error.isEmpty() ? "" : "<p class=\"error\">" + htmlEscape(error) + "</p>");
+  page.replace("%PASSWORD_HINT%", hasSavedConfig ? "<small class=\"hint\">Leave empty to keep the saved password.</small>" : "");
   page.replace("%WIFI_SSID%", htmlEscape(values.wifiSsid));
   page.replace("%WIFI_PASSWORD%", htmlEscape(values.wifiPassword));
   page.replace("%HUB_HOST%", htmlEscape(values.hubHost));
   page.replace("%HUB_PORT%", values.hubPort ? String(values.hubPort) : htmlEscape(server.arg("hub_port")));
   page.replace("%STATION_NAME%", htmlEscape(values.stationName));
   page.replace("%LOCATION%", htmlEscape(values.location));
-  server.send(error.isEmpty() ? 200 : 400, "text/html", page);
+  server.send(status, "text/html", page);
 }
 
+// The access point is open, so the saved Wi-Fi password is never sent back to the page: anyone
+// nearby could read it. Leaving the field empty keeps it.
 void handleConfigPage() {
-  Config empty = {"", "", "", 1883, "", ""};
-  sendConfigPage(empty, "");
+  Config values = {"", "", "", 1883, "", ""};
+  if (hasSavedConfig) {
+    values = savedConfig;
+    values.wifiPassword = "";
+  }
+  sendConfigPage(values, setupNotice, 200);
 }
 
 // Returns 0 when the text is not a whole number from 1 to 65535.
@@ -287,7 +312,8 @@ void handleSave() {
   Config values;
   values.wifiSsid = server.arg("wifi_ssid");
   values.wifiSsid.trim();
-  values.wifiPassword = server.arg("wifi_password");
+  String typedPassword = server.arg("wifi_password");
+  values.wifiPassword = (typedPassword.isEmpty() && hasSavedConfig) ? savedConfig.wifiPassword : typedPassword;
   values.hubHost = server.arg("hub_host");
   values.hubHost.trim();
   String portText = server.arg("hub_port");
@@ -301,7 +327,8 @@ void handleSave() {
   String error = validate(values);
   if (!error.isEmpty()) {
     Serial.printf("Form refused: %s\n", error.c_str());
-    sendConfigPage(values, error);
+    values.wifiPassword = typedPassword;
+    sendConfigPage(values, error, 400);
     return;
   }
 
@@ -331,17 +358,33 @@ bool loadConfig(Config &config) {
   return complete;
 }
 
-// The Wi-Fi driver retries on its own and fails the same way many times in a row; printing only
-// a changed reason keeps the serial monitor readable.
+bool isClearWifiReason(uint8_t reason) {
+  return reason == WIFI_REASON_NO_AP_FOUND || reason == WIFI_REASON_AUTH_FAIL ||
+         reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT;
+}
+
+String wifiReasonText(uint8_t reason) {
+  if (reason == WIFI_REASON_NO_AP_FOUND) return "network not found: check its name, and that it works on 2.4 GHz";
+  if (reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT) return "wrong password";
+  return "Wi-Fi error " + String(reason);
+}
+
+// The Wi-Fi driver retries on its own and alternates between the same few reasons; printing each
+// one once per attempt keeps the serial monitor readable. Codes such as 36 come along with the
+// real cause, so they never replace a clear reason in the message shown on the form.
 void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
-  static uint8_t lastReason = 0;
   uint8_t reason = info.wifi_sta_disconnected.reason;
-  if (reason == lastReason) return;
-  lastReason = reason;
-  const char *meaning = "";
-  if (reason == WIFI_REASON_NO_AP_FOUND) meaning = " (network not found: wrong name, or not on 2.4 GHz)";
-  else if (reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT) meaning = " (wrong password)";
-  Serial.printf("Wi-Fi refused, reason %u%s\n", reason, meaning);
+  if (isClearWifiReason(reason) || wifiFailReason == 0) wifiFailReason = reason;
+  if (wifiReasonPrinted[reason]) return;
+  wifiReasonPrinted[reason] = true;
+  Serial.printf("Wi-Fi refused, reason %u (%s)\n", reason, wifiReasonText(reason).c_str());
+}
+
+void startWifiAttempt() {
+  wifiFailReason = 0;
+  memset(wifiReasonPrinted, 0, sizeof(wifiReasonPrinted));
+  state = CONNECTING;
+  stateSince = millis();
 }
 
 void startWifi(const Config &config) {
@@ -353,7 +396,17 @@ void startWifi(const Config &config) {
   WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
   Serial.printf("Joining Wi-Fi \"%s\"...\n", config.wifiSsid.c_str());
-  state = CONNECTING;
+  startWifiAttempt();
+}
+
+void startAccessPoint();
+
+void reopenSetup() {
+  String reason = wifiFailReason ? wifiReasonText(wifiFailReason) : "no answer from the network";
+  setupNotice = "Could not join \"" + savedConfig.wifiSsid + "\" (" + reason + "). Correct the settings and save.";
+  Serial.printf("Wi-Fi not joined in %lu s: reopening the setup page.\n", WIFI_JOIN_TIMEOUT_MS / 1000);
+  WiFi.disconnect(true);
+  startAccessPoint();
 }
 
 void followWifi() {
@@ -361,9 +414,24 @@ void followWifi() {
   if (state == CONNECTING && connected) {
     Serial.printf("Wi-Fi joined, station address %s\n", WiFi.localIP().toString().c_str());
     state = WIFI_JOINED;
+  } else if (state == CONNECTING && millis() - stateSince >= WIFI_JOIN_TIMEOUT_MS) {
+    reopenSetup();
   } else if (state == WIFI_JOINED && !connected) {
     Serial.println("Wi-Fi lost, trying to join again.");
-    state = CONNECTING;
+    startWifiAttempt();
+  }
+}
+
+void followSetup() {
+  dns.processNextRequest();
+  server.handleClient();
+  // Only a setup page opened after a failure retries: a new station has nothing to retry.
+  if (!hasSavedConfig) return;
+  if (WiFi.softAPgetStationNum() > 0) {
+    stateSince = millis();
+  } else if (millis() - stateSince >= SETUP_IDLE_RETRY_MS) {
+    Serial.println("No phone on the setup page for 3 min: restarting to try the saved Wi-Fi again.");
+    ESP.restart();
   }
 }
 
@@ -387,6 +455,8 @@ void startAccessPoint() {
   server.on("/save", HTTP_POST, handleSave);
   server.onNotFound(redirectToConfigPage);
   server.begin();
+  state = SETUP;
+  stateSince = millis();
 }
 
 void setup() {
@@ -394,12 +464,12 @@ void setup() {
   for (int pin : LED_PINS) pinMode(pin, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.println("\nStation started. Short press: measure. Hold 5 s: reset.");
-  Config config;
-  if (loadConfig(config)) {
+  hasSavedConfig = loadConfig(savedConfig);
+  if (hasSavedConfig) {
     Serial.printf("Configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\"\n",
-                  config.wifiSsid.c_str(), config.hubHost.c_str(), config.hubPort,
-                  config.stationName.c_str(), config.location.c_str());
-    startWifi(config);
+                  savedConfig.wifiSsid.c_str(), savedConfig.hubHost.c_str(), savedConfig.hubPort,
+                  savedConfig.stationName.c_str(), savedConfig.location.c_str());
+    startWifi(savedConfig);
   } else {
     Serial.println("No configuration saved: opening the setup access point.");
     startAccessPoint();
@@ -409,9 +479,8 @@ void setup() {
 void loop() {
   handleButton();
   updateLeds();
-  if (state == UNCONFIGURED) {
-    dns.processNextRequest();
-    server.handleClient();
+  if (state == SETUP) {
+    followSetup();
   } else {
     followWifi();
   }
