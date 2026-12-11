@@ -183,7 +183,8 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 
 // The page is the station's LEDs on a screen: each half takes the colour of its range, and the
 // small square next to the state blinks like the LEDs do. It arrives with the current values
-// inside it, then asks /data every 5 s, so it is never empty and stays current without reloading.
+// inside it, then asks /data every second (a button press shows at once), never sending a new
+// request before the last one answered, so a slow Wi-Fi cannot pile requests up on the station.
 const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -391,13 +392,14 @@ async function refresh() {
     setLights(false, false);
     $("state").textContent = "Station not answering, retrying";
   }
+  setTimeout(refresh, 1000);
 }
 
 buildScale("temperature");
 buildScale("humidity");
 render(%INITIAL_DATA%);
 requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("ready")));
-setInterval(refresh, 5000);
+setTimeout(refresh, 1000);
 setInterval(showAge, 1000);
 </script>
 </body>
