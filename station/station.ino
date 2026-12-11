@@ -180,104 +180,211 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 </html>
 )HTML";
 
-// The page arrives with the current values inside it, then asks /data every 5 s, so it is never
-// empty and stays current without reloading.
-// The range bar uses the same colour as the LED lit on the station.
+// The page is the station's LEDs on a screen: each half takes the colour of its range, and the
+// small square next to the state blinks like the LEDs do. It arrives with the current values
+// inside it, then asks /data every 5 s, so it is never empty and stays current without reloading.
 const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111111">
 <title>Weather station</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 0; padding: 1.25rem; color: #111; background: #fff; }
-  main { max-width: 40rem; margin: 0 auto; }
-  h1 { font-size: 1.4rem; margin: 0; }
-  .place { color: #444; margin: 0.2rem 0 1.5rem; }
-  .values { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
-  @media (max-width: 30rem) { .values { grid-template-columns: 1fr; } }
-  .label { font-size: 0.9rem; color: #444; text-transform: uppercase; letter-spacing: 0.05em; }
-  .number { font-size: 3.5rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
-  .bar { height: 0.5rem; margin: 0.4rem 0 0.3rem; background: #ddd; }
-  .range { color: #444; }
-  .blue { background: #1565c0; } .green { background: #2e7d32; } .red { background: #c62828; }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 2rem 0 0; border-top: 1px solid #ccc; padding-top: 1rem; }
-  dt { color: #444; } dd { margin: 0; }
-  .warning { color: #a00; font-weight: 600; }
+  :root {
+    --ink: #f3efe6;
+    --ink-soft: rgba(243, 239, 230, 0.62);
+    --line: rgba(243, 239, 230, 0.28);
+    --cold: #123a63;
+    --mild: #1d4a36;
+    --hot: #7d2617;
+    --none: #262626;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #111; color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display: grid; grid-template-rows: auto 1fr auto; min-height: 100dvh; }
+  .strip { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 1.5rem;
+    padding: 0.9rem clamp(1rem, 3vw, 2.5rem); font-size: 0.85rem; letter-spacing: 0.02em; }
+  .strip .grow { flex: 1; }
+  .strip span { white-space: nowrap; }
+  #name { font-weight: 600; font-size: 1rem; }
+  #location { color: var(--ink-soft); }
+  .state { display: inline-flex; align-items: center; gap: 0.55rem; }
+  .led { width: 0.6rem; height: 0.6rem; background: var(--ink); }
+  .led.pending { animation: slow 2s steps(1) infinite; }
+  .led.blocked { animation: flash 2s steps(1) infinite; }
+  .led.connecting { animation: slow 0.5s steps(1) infinite; }
+  @keyframes slow { 50% { opacity: 0; } }
+  @keyframes flash { 10% { opacity: 0; } }
+  .meta { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+  main { display: grid; grid-template-columns: 1fr 1fr; }
+  .panel { position: relative; display: flex; flex-direction: column; justify-content: flex-end;
+    padding: clamp(1.25rem, 4vw, 3.5rem); background: var(--none); }
+  /* Only after the first display, so a fresh page does not fade in from grey. */
+  body.ready .panel { transition: background-color 1.2s ease, opacity 0.6s; }
+  .panel.cold { background: var(--cold); } .panel.mild { background: var(--mild); } .panel.hot { background: var(--hot); }
+  .panel + .panel { border-left: 1px solid rgba(0, 0, 0, 0.35); }
+  body.lost .panel { opacity: 0.45; }
+  .kind { position: absolute; top: clamp(1.25rem, 4vw, 3.5rem); font-size: 0.8rem;
+    text-transform: uppercase; letter-spacing: 0.16em; color: var(--ink-soft); }
+  .value { display: flex; align-items: flex-start; line-height: 0.85; margin-bottom: 1.2rem; }
+  .num { font-size: clamp(5.5rem, 13vw, 13rem); font-weight: 200; letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums; }
+  .unit { font-size: clamp(1.4rem, 2.6vw, 2.6rem); font-weight: 300; margin: 0.35em 0 0 0.3em; color: var(--ink-soft); }
+  .range { font-size: 1rem; min-height: 1.4em; margin-bottom: 1.6rem; }
+  .scale { position: relative; height: 2.6rem; }
+  .track { position: absolute; left: 0; right: 0; top: 0.9rem; height: 1px; background: var(--line); }
+  .tick { position: absolute; top: 0.5rem; width: 1px; height: 0.8rem; background: var(--ink-soft); }
+  .tick span { position: absolute; top: 1.05rem; transform: translateX(-50%); font-size: 0.75rem;
+    color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+  .tick.end span { transform: none; } .tick.end:last-child span { transform: translateX(-100%); }
+  .needle { position: absolute; top: 0; width: 3px; height: 1.8rem; margin-left: -1px; background: var(--ink); }
+  body.ready .needle { transition: left 1.2s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .needle.hidden { display: none; }
+  @media (max-width: 44rem) {
+    main { grid-template-columns: 1fr; }
+    .panel { min-height: 42dvh; }
+    .panel + .panel { border-left: 0; border-top: 1px solid rgba(0, 0, 0, 0.35); }
+    .num { font-size: clamp(5rem, 27vw, 9rem); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    body.ready .panel, body.ready .needle { transition: none; }
+    .led { animation: none !important; }
+  }
 </style>
 </head>
 <body>
+<header class="strip">
+  <span id="name"></span>
+  <span id="location" class="grow"></span>
+  <span class="state"><i class="led" id="led" aria-hidden="true"></i><span id="state"></span></span>
+</header>
 <main>
-<h1 id="name"></h1>
-<p class="place" id="location"></p>
-<div class="values">
-  <section>
-    <div class="label">Temperature</div>
-    <div class="number" id="temperature">--</div>
-    <div class="bar" id="temperature_bar"></div>
+  <section class="panel" id="temperature">
+    <div class="kind">Temperature</div>
+    <div class="value"><span class="num" id="temperature_num">--</span><span class="unit">°C</span></div>
     <div class="range" id="temperature_range"></div>
+    <div class="scale" id="temperature_scale"></div>
   </section>
-  <section>
-    <div class="label">Humidity</div>
-    <div class="number" id="humidity">--</div>
-    <div class="bar" id="humidity_bar"></div>
+  <section class="panel" id="humidity">
+    <div class="kind">Humidity</div>
+    <div class="value"><span class="num" id="humidity_num">--</span><span class="unit">%</span></div>
     <div class="range" id="humidity_range"></div>
+    <div class="scale" id="humidity_scale"></div>
   </section>
-</div>
-<dl>
-  <dt>State</dt><dd id="state"></dd>
-  <dt>Last reading</dt><dd id="reading"></dd>
-  <dt>Reads every</dt><dd id="interval"></dd>
-  <dt>Station ID</dt><dd id="station_id"></dd>
-</dl>
 </main>
+<footer class="strip meta">
+  <span id="reading" class="grow"></span>
+  <span id="interval"></span>
+  <span id="station_id"></span>
+</footer>
 <script>
-const COLOURS = ["blue", "green", "red"];
-const TEMPERATURE_RANGES = ["below 15 °C", "15 to 25 °C", "25 °C and above"];
-const HUMIDITY_RANGES = ["below 40 %", "40 to 60 %", "60 % and above"];
-const STATES = {
-  connecting: "Connecting to the hub",
-  pending: "Waiting for the hub to accept it",
-  accepted: "Accepted: readings are sent to the hub",
-  refused: "Refused by the hub: nothing is sent",
-  suspended: "Suspended by the hub: nothing is sent",
+const PANEL_CLASS = ["cold", "mild", "hot"];
+// The scale shows the useful part of the range; values outside it pin the needle to the edge.
+const SCALES = {
+  temperature: { min: 0, max: 40, ticks: [0, 15, 25, 40], unit: "°C",
+    ranges: ["Below 15 °C", "15 to 25 °C", "25 °C and above"] },
+  humidity: { min: 0, max: 100, ticks: [0, 40, 60, 100], unit: "%",
+    ranges: ["Below 40 %", "40 to 60 %", "60 % and above"] },
 };
+const STATES = {
+  connecting: ["connecting", "Connecting to the hub"],
+  pending: ["pending", "Waiting for the hub to accept it"],
+  accepted: ["", "Accepted, readings sent to the hub"],
+  refused: ["blocked", "Refused by the hub, nothing sent"],
+  suspended: ["blocked", "Suspended by the hub, nothing sent"],
+};
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const $ = (id) => document.getElementById(id);
+const shown = { temperature: null, humidity: null };
+let reading = null;  // last data, and when it was received, for the live "s ago"
 
-function showValue(prefix, value, unit, range, labels) {
-  $(prefix).textContent = value === null ? "--" : value.toFixed(1) + " " + unit;
-  $(prefix + "_bar").className = "bar " + (range === null ? "" : COLOURS[range]);
-  $(prefix + "_range").textContent = range === null ? "" : labels[range];
+function position(scale, value) {
+  return Math.min(100, Math.max(0, (value - scale.min) / (scale.max - scale.min) * 100));
+}
+
+function buildScale(kind) {
+  const scale = SCALES[kind];
+  const box = $(kind + "_scale");
+  box.innerHTML = '<div class="track"></div><i class="needle hidden" id="' + kind + '_needle"></i>';
+  scale.ticks.forEach((tick, index) => {
+    const mark = document.createElement("div");
+    mark.className = "tick" + (index === 0 || index === scale.ticks.length - 1 ? " end" : "");
+    mark.style.left = position(scale, tick) + "%";
+    mark.innerHTML = "<span>" + tick + "</span>";
+    box.appendChild(mark);
+  });
+}
+
+// Rolls the number from the value on screen to the new one, so a change is seen, not just swapped.
+function rollNumber(kind, target) {
+  const element = $(kind + "_num");
+  const from = shown[kind];
+  shown[kind] = target;
+  if (target === null) { element.textContent = "--"; return; }
+  if (from === null || reduceMotion) { element.textContent = target.toFixed(1); return; }
+  const start = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / 700);
+    const eased = 1 - Math.pow(1 - t, 3);
+    element.textContent = (from + (target - from) * eased).toFixed(1);
+    if (t < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+function showMeasure(kind, value, range, failed) {
+  const scale = SCALES[kind];
+  $(kind).className = "panel" + (range === null ? "" : " " + PANEL_CLASS[range]);
+  rollNumber(kind, value);
+  $(kind + "_range").textContent = failed ? "Sensor read failed: check the wires on GPIO 25"
+                                          : (range === null ? "" : scale.ranges[range]);
+  const needle = $(kind + "_needle");
+  needle.classList.toggle("hidden", value === null);
+  if (value !== null) needle.style.left = position(scale, value) + "%";
+}
+
+function showAge() {
+  if (!reading) return;
+  const element = $("reading");
+  if (reading.data.reading_age_s === null) { element.textContent = "No reading yet"; return; }
+  const age = reading.data.reading_age_s + Math.floor((Date.now() - reading.at) / 1000);
+  const clock = reading.data.reading_time ? " · " + reading.data.reading_time + " UTC" : " · time not known yet";
+  element.textContent = (reading.data.reading_ok ? "Read " : "Failed read ") + age + " s ago" + clock;
 }
 
 function render(data) {
-    $("name").textContent = data.name;
-    $("location").textContent = data.location;
-    $("state").textContent = STATES[data.state];
-    $("interval").textContent = data.interval_s + " s";
-    $("station_id").textContent = data.station_id;
-    showValue("temperature", data.temperature_c, "°C", data.temperature_range, TEMPERATURE_RANGES);
-    showValue("humidity", data.humidity_pct, "%", data.humidity_range, HUMIDITY_RANGES);
-    const reading = $("reading");
-    reading.className = data.reading_ok ? "" : "warning";
-    if (data.reading_age_s === null) {
-      reading.textContent = "none yet";
-    } else if (!data.reading_ok) {
-      reading.textContent = "failed " + data.reading_age_s + " s ago: check the sensor wires";
-    } else {
-      reading.textContent = data.reading_age_s + " s ago" + (data.reading_time ? " (" + data.reading_time + " UTC)" : ", time not known yet");
-    }
+  reading = { data, at: Date.now() };
+  document.body.classList.remove("lost");
+  $("name").textContent = data.name;
+  $("location").textContent = data.location;
+  const [ledClass, stateText] = STATES[data.state];
+  $("led").className = "led " + ledClass;
+  $("state").textContent = stateText;
+  $("interval").textContent = "Every " + data.interval_s + " s";
+  $("station_id").textContent = data.station_id;
+  const failed = !data.reading_ok;
+  showMeasure("temperature", data.temperature_c, data.temperature_range, failed);
+  showMeasure("humidity", data.humidity_pct, data.humidity_range, failed);
+  showAge();
 }
 
 async function refresh() {
   try {
     render(await (await fetch("/data")).json());
   } catch (error) {
+    document.body.classList.add("lost");
     $("state").textContent = "Station not answering, retrying";
   }
 }
+
+buildScale("temperature");
+buildScale("humidity");
 render(%INITIAL_DATA%);
+requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add("ready")));
 setInterval(refresh, 5000);
+setInterval(showAge, 1000);
 </script>
 </body>
 </html>
