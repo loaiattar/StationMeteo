@@ -1,11 +1,13 @@
 // Weather station firmware.
-// Step 4: with no configuration, the station opens its own Wi-Fi access point, runs a slow
-// LED chaser and serves its configuration form at 192.168.4.1.
+// Step 5: with no configuration, the station opens its own Wi-Fi access point, runs a slow
+// LED chaser and serves its configuration form at 192.168.4.1. The form is checked, saved to
+// flash, and the station restarts.
 // A short press is reported; holding the button 5 s wipes all stored data and restarts.
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <Preferences.h>
 #include <nvs_flash.h>
 
 // Temperature blue, green, red, then humidity blue, green, red.
@@ -17,6 +19,7 @@ const unsigned long DEBOUNCE_MS = 30;
 const unsigned long SHORT_PRESS_MAX_MS = 1000;  // longer than this is a reset attempt, not a press
 const unsigned long RESET_HOLD_MS = 5000;
 const unsigned long CHASER_STEP_MS = 300;
+const unsigned long RESTART_AFTER_SAVE_MS = 1000;  // lets the phone receive the "saved" page first
 
 bool buttonDown = false;
 bool lastRawState = false;
@@ -26,6 +29,17 @@ int warningLedsShown = 0;
 
 int chaserLed = 0;
 unsigned long chaserStepStart = 0;
+
+unsigned long restartAt = 0;  // 0 means no restart planned
+
+struct Config {
+  String wifiSsid;
+  String wifiPassword;
+  String hubHost;
+  uint16_t hubPort;
+  String stationName;
+  String location;
+};
 
 WebServer server(80);
 // Answers every name lookup with the station's address, so the phone opens the form by itself
@@ -44,6 +58,7 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   main { max-width: 26rem; margin: 0 auto; }
   h1 { font-size: 1.25rem; margin: 0 0 0.25rem; }
   p { margin: 0 0 1.25rem; color: #444; }
+  .error { color: #a00; font-weight: 600; border-left: 4px solid #a00; padding-left: 0.6rem; }
   label { display: block; font-weight: 600; margin: 1rem 0 0.3rem; }
   input { box-sizing: border-box; width: 100%; font-size: 16px; padding: 0.7rem; border: 1px solid #888; border-radius: 4px; }
   button { width: 100%; margin-top: 1.5rem; padding: 0.9rem; font-size: 1rem; font-weight: 600; color: #fff; background: #111; border: 0; border-radius: 4px; }
@@ -53,22 +68,37 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 <main>
 <h1>%NAME%</h1>
 <p>Enter the Wi-Fi network and the hub that this station should join. After saving, the station restarts and connects.</p>
+%ERROR%
 <form method="POST" action="/save">
   <label for="wifi_ssid">Wi-Fi name</label>
-  <input id="wifi_ssid" name="wifi_ssid" autocapitalize="off" autocorrect="off" required>
+  <input id="wifi_ssid" name="wifi_ssid" value="%WIFI_SSID%" autocapitalize="off" autocorrect="off" required>
   <label for="wifi_password">Wi-Fi password</label>
-  <input id="wifi_password" name="wifi_password" type="password">
+  <input id="wifi_password" name="wifi_password" type="password" value="%WIFI_PASSWORD%">
   <label for="hub_host">Hub address</label>
-  <input id="hub_host" name="hub_host" autocapitalize="off" autocorrect="off" required>
+  <input id="hub_host" name="hub_host" value="%HUB_HOST%" autocapitalize="off" autocorrect="off" required>
   <label for="hub_port">Hub port</label>
-  <input id="hub_port" name="hub_port" inputmode="numeric" value="1883" required>
+  <input id="hub_port" name="hub_port" inputmode="numeric" value="%HUB_PORT%" required>
   <label for="station_name">Station name</label>
-  <input id="station_name" name="station_name" required>
+  <input id="station_name" name="station_name" value="%STATION_NAME%" required>
   <label for="location">Location</label>
-  <input id="location" name="location" required>
+  <input id="location" name="location" value="%LOCATION%" required>
   <button type="submit">Save and restart</button>
 </form>
 </main>
+</body>
+</html>
+)HTML";
+
+const char SAVED_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Station setup</title>
+<style>body { font-family: system-ui, sans-serif; padding: 1rem; color: #111; }</style>
+</head>
+<body>
+<p>Saved. The station is restarting and will join "%WIFI_SSID%". You can reconnect your phone to your usual Wi-Fi.</p>
 </body>
 </html>
 )HTML";
@@ -159,10 +189,128 @@ String accessPointName() {
   return String(name);
 }
 
-void handleConfigPage() {
+// Values typed by the user go back into the page; escaping stops a quote or "<" from breaking the
+// HTML, and "%" from being taken for one of our placeholders.
+String htmlEscape(const String &text) {
+  String out;
+  for (char c : text) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '%': out += "&#37;"; break;
+      default: out += c;
+    }
+  }
+  return out;
+}
+
+void sendConfigPage(const Config &values, const String &error) {
   String page = FPSTR(CONFIG_PAGE);
   page.replace("%NAME%", accessPointName());
+  page.replace("%ERROR%", error.isEmpty() ? "" : "<p class=\"error\">" + htmlEscape(error) + "</p>");
+  page.replace("%WIFI_SSID%", htmlEscape(values.wifiSsid));
+  page.replace("%WIFI_PASSWORD%", htmlEscape(values.wifiPassword));
+  page.replace("%HUB_HOST%", htmlEscape(values.hubHost));
+  page.replace("%HUB_PORT%", values.hubPort ? String(values.hubPort) : htmlEscape(server.arg("hub_port")));
+  page.replace("%STATION_NAME%", htmlEscape(values.stationName));
+  page.replace("%LOCATION%", htmlEscape(values.location));
+  server.send(error.isEmpty() ? 200 : 400, "text/html", page);
+}
+
+void handleConfigPage() {
+  Config empty = {"", "", "", 1883, "", ""};
+  sendConfigPage(empty, "");
+}
+
+// Returns 0 when the text is not a whole number from 1 to 65535.
+uint16_t parsePort(const String &text) {
+  if (text.isEmpty() || text.length() > 5) return 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') return 0;
+  }
+  long port = text.toInt();
+  return (port >= 1 && port <= 65535) ? port : 0;
+}
+
+// Returns an empty string when the form is valid, otherwise what is wrong and how to fix it.
+String validate(const Config &values) {
+  if (values.wifiSsid.isEmpty()) return "Wi-Fi name is empty: type the name of the network to join.";
+  if (values.wifiSsid.length() > 32) return "Wi-Fi name is too long: a Wi-Fi name has at most 32 characters.";
+  int passwordLength = values.wifiPassword.length();
+  if (passwordLength > 0 && (passwordLength < 8 || passwordLength > 63)) {
+    return "Wi-Fi password must be 8 to 63 characters, or empty for an open network.";
+  }
+  if (values.hubHost.isEmpty()) return "Hub address is empty: type the address shown by the hub team.";
+  if (values.hubPort == 0) return "Hub port must be a whole number from 1 to 65535, for example 1883.";
+  if (values.stationName.isEmpty()) return "Station name is empty: give this station a name.";
+  if (values.location.isEmpty()) return "Location is empty: say where the station is, for example room-2.";
+  return "";
+}
+
+void saveConfig(const Config &values) {
+  Preferences storage;
+  storage.begin("config", false);
+  // "complete" is cleared first and written last: if the power is cut in between, the next boot
+  // sees no complete configuration and opens the form again instead of using half of one.
+  storage.remove("complete");
+  storage.putString("wifi_ssid", values.wifiSsid);
+  storage.putString("wifi_pass", values.wifiPassword);
+  storage.putString("hub_host", values.hubHost);
+  storage.putUShort("hub_port", values.hubPort);
+  storage.putString("name", values.stationName);
+  storage.putString("location", values.location);
+  storage.putBool("complete", true);
+  storage.end();
+}
+
+// Spaces typed by mistake around a value would make the Wi-Fi name or address wrong without
+// anyone seeing why. The password is kept as typed: spaces can be part of it.
+void handleSave() {
+  Config values;
+  values.wifiSsid = server.arg("wifi_ssid");
+  values.wifiSsid.trim();
+  values.wifiPassword = server.arg("wifi_password");
+  values.hubHost = server.arg("hub_host");
+  values.hubHost.trim();
+  String portText = server.arg("hub_port");
+  portText.trim();
+  values.hubPort = parsePort(portText);
+  values.stationName = server.arg("station_name");
+  values.stationName.trim();
+  values.location = server.arg("location");
+  values.location.trim();
+
+  String error = validate(values);
+  if (!error.isEmpty()) {
+    Serial.printf("Form refused: %s\n", error.c_str());
+    sendConfigPage(values, error);
+    return;
+  }
+
+  saveConfig(values);
+  Serial.printf("Configuration saved for Wi-Fi \"%s\", hub %s:%u. Restarting.\n",
+                values.wifiSsid.c_str(), values.hubHost.c_str(), values.hubPort);
+  String page = FPSTR(SAVED_PAGE);
+  page.replace("%WIFI_SSID%", htmlEscape(values.wifiSsid));
   server.send(200, "text/html", page);
+  restartAt = millis() + RESTART_AFTER_SAVE_MS;
+}
+
+// Until step 6 uses it, the saved configuration is only printed, to prove it survived the restart.
+void printSavedConfig() {
+  Preferences storage;
+  storage.begin("config", true);
+  if (!storage.getBool("complete", false)) {
+    Serial.println("No saved configuration.");
+  } else {
+    Serial.printf("Saved configuration: Wi-Fi \"%s\", hub %s:%u, name \"%s\", location \"%s\"\n",
+                  storage.getString("wifi_ssid").c_str(), storage.getString("hub_host").c_str(),
+                  storage.getUShort("hub_port"), storage.getString("name").c_str(),
+                  storage.getString("location").c_str());
+  }
+  storage.end();
 }
 
 // Phones test the connection by loading their own check pages; sending them to the form makes
@@ -182,6 +330,7 @@ void startAccessPoint() {
 
   dns.start(53, "*", WiFi.softAPIP());
   server.on("/", HTTP_GET, handleConfigPage);
+  server.on("/save", HTTP_POST, handleSave);
   server.onNotFound(redirectToConfigPage);
   server.begin();
 }
@@ -191,6 +340,7 @@ void setup() {
   for (int pin : LED_PINS) pinMode(pin, OUTPUT);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.println("\nStation started. Short press: measure. Hold 5 s: reset.");
+  printSavedConfig();
   startAccessPoint();
 }
 
@@ -199,4 +349,5 @@ void loop() {
   updateLeds();
   dns.processNextRequest();
   server.handleClient();
+  if (restartAt && (long)(millis() - restartAt) >= 0) ESP.restart();
 }
