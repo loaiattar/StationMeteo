@@ -7,6 +7,7 @@
 // It reads the DHT22 every interval_s, lights one temperature and one humidity range LED, and
 // publishes the reading only when accepted and when the time (NTP) is known. The hub can change
 // name, location and interval, and order "identify" or "reset".
+// Once on the Wi-Fi, the station serves a live page of its readings at its own address.
 // Short press: measure now. Hold 5 s: wipe everything and restart as a new station.
 
 #include <WiFi.h>
@@ -107,6 +108,7 @@ struct Reading {
 Reading lastReading = {false, 0, 0};
 bool hasReading = false;
 unsigned long lastSensorRead = 0;
+time_t lastReadingTime = 0;  // 0 while the clock is not set
 unsigned long lastScheduledMeasure = 0;
 unsigned long identifyUntil = 0;  // 0 means not identifying
 bool timeAnnounced = false;
@@ -174,6 +176,109 @@ const char CONFIG_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   <button type="submit">Save and restart</button>
 </form>
 </main>
+</body>
+</html>
+)HTML";
+
+// The page arrives with the current values inside it, then asks /data every 5 s, so it is never
+// empty and stays current without reloading.
+// The range bar uses the same colour as the LED lit on the station.
+const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weather station</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 1.25rem; color: #111; background: #fff; }
+  main { max-width: 40rem; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  .place { color: #444; margin: 0.2rem 0 1.5rem; }
+  .values { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+  @media (max-width: 30rem) { .values { grid-template-columns: 1fr; } }
+  .label { font-size: 0.9rem; color: #444; text-transform: uppercase; letter-spacing: 0.05em; }
+  .number { font-size: 3.5rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .bar { height: 0.5rem; margin: 0.4rem 0 0.3rem; background: #ddd; }
+  .range { color: #444; }
+  .blue { background: #1565c0; } .green { background: #2e7d32; } .red { background: #c62828; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 2rem 0 0; border-top: 1px solid #ccc; padding-top: 1rem; }
+  dt { color: #444; } dd { margin: 0; }
+  .warning { color: #a00; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="name"></h1>
+<p class="place" id="location"></p>
+<div class="values">
+  <section>
+    <div class="label">Temperature</div>
+    <div class="number" id="temperature">--</div>
+    <div class="bar" id="temperature_bar"></div>
+    <div class="range" id="temperature_range"></div>
+  </section>
+  <section>
+    <div class="label">Humidity</div>
+    <div class="number" id="humidity">--</div>
+    <div class="bar" id="humidity_bar"></div>
+    <div class="range" id="humidity_range"></div>
+  </section>
+</div>
+<dl>
+  <dt>State</dt><dd id="state"></dd>
+  <dt>Last reading</dt><dd id="reading"></dd>
+  <dt>Reads every</dt><dd id="interval"></dd>
+  <dt>Station ID</dt><dd id="station_id"></dd>
+</dl>
+</main>
+<script>
+const COLOURS = ["blue", "green", "red"];
+const TEMPERATURE_RANGES = ["below 15 °C", "15 to 25 °C", "25 °C and above"];
+const HUMIDITY_RANGES = ["below 40 %", "40 to 60 %", "60 % and above"];
+const STATES = {
+  connecting: "Connecting to the hub",
+  pending: "Waiting for the hub to accept it",
+  accepted: "Accepted: readings are sent to the hub",
+  refused: "Refused by the hub: nothing is sent",
+  suspended: "Suspended by the hub: nothing is sent",
+};
+const $ = (id) => document.getElementById(id);
+
+function showValue(prefix, value, unit, range, labels) {
+  $(prefix).textContent = value === null ? "--" : value.toFixed(1) + " " + unit;
+  $(prefix + "_bar").className = "bar " + (range === null ? "" : COLOURS[range]);
+  $(prefix + "_range").textContent = range === null ? "" : labels[range];
+}
+
+function render(data) {
+    $("name").textContent = data.name;
+    $("location").textContent = data.location;
+    $("state").textContent = STATES[data.state];
+    $("interval").textContent = data.interval_s + " s";
+    $("station_id").textContent = data.station_id;
+    showValue("temperature", data.temperature_c, "°C", data.temperature_range, TEMPERATURE_RANGES);
+    showValue("humidity", data.humidity_pct, "%", data.humidity_range, HUMIDITY_RANGES);
+    const reading = $("reading");
+    reading.className = data.reading_ok ? "" : "warning";
+    if (data.reading_age_s === null) {
+      reading.textContent = "none yet";
+    } else if (!data.reading_ok) {
+      reading.textContent = "failed " + data.reading_age_s + " s ago: check the sensor wires";
+    } else {
+      reading.textContent = data.reading_age_s + " s ago" + (data.reading_time ? " (" + data.reading_time + " UTC)" : ", time not known yet");
+    }
+}
+
+async function refresh() {
+  try {
+    render(await (await fetch("/data")).json());
+  } catch (error) {
+    $("state").textContent = "Station not answering, retrying";
+  }
+}
+render(%INITIAL_DATA%);
+setInterval(refresh, 5000);
+</script>
 </body>
 </html>
 )HTML";
@@ -253,6 +358,8 @@ void measure() {
     bool valid = dht.getStatus() == DHTesp::ERROR_NONE && !isnan(temperature) && !isnan(humidity) &&
                  temperature >= -20 && temperature <= 60 && humidity >= 0 && humidity <= 100;
     lastReading = {valid, temperature, humidity};
+    time_t clock = time(nullptr);
+    lastReadingTime = clock >= EARLIEST_VALID_TIME ? clock : 0;
     if (valid) {
       Serial.printf("Reading: %.1f C, %.1f %%\n", temperature, humidity);
     } else {
@@ -476,6 +583,10 @@ void saveConfig(const Config &values) {
 // Spaces typed by mistake around a value would make the Wi-Fi name or address wrong without
 // anyone seeing why. The password is kept as typed: spaces can be part of it.
 void handleSave() {
+  if (state != SETUP) {
+    server.send(404, "text/plain", "The setup form is only open in setup mode.");
+    return;
+  }
   Config values;
   values.wifiSsid = server.arg("wifi_ssid");
   values.wifiSsid.trim();
@@ -555,6 +666,8 @@ void startWifiAttempt() {
   stateSince = millis();
 }
 
+void startWebServer();
+
 void startWifi(const Config &config) {
   // The configuration lives in our own storage; this stops the Wi-Fi library keeping a second
   // copy of the password that a reset would also have to find.
@@ -565,6 +678,7 @@ void startWifi(const Config &config) {
   WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
   Serial.printf("Joining Wi-Fi \"%s\"...\n", config.wifiSsid.c_str());
   startWifiAttempt();
+  startWebServer();
 }
 
 void startAccessPoint();
@@ -752,7 +866,6 @@ void followNetwork() {
 
 void followSetup() {
   dns.processNextRequest();
-  server.handleClient();
   // Only a setup page opened after a failure retries: a new station has nothing to retry.
   if (!hasSavedConfig) return;
   if (WiFi.softAPgetStationNum() > 0) {
@@ -779,12 +892,92 @@ void startAccessPoint() {
                 name.c_str(), WiFi.softAPIP().toString().c_str());
 
   dns.start(53, "*", WiFi.softAPIP());
-  server.on("/", HTTP_GET, handleConfigPage);
-  server.on("/save", HTTP_POST, handleSave);
-  server.onNotFound(redirectToConfigPage);
-  server.begin();
   state = SETUP;
+  startWebServer();
   stateSince = millis();
+}
+
+const char *stateName() {
+  switch (state) {
+    case PENDING: return "pending";
+    case ACCEPTED: return "accepted";
+    case REFUSED: return "refused";
+    case SUSPENDED: return "suspended";
+    default: return "connecting";
+  }
+}
+
+String stationData() {
+  JsonDocument data;
+  data["station_id"] = stationId;
+  data["name"] = savedConfig.stationName;
+  data["location"] = savedConfig.location;
+  data["state"] = stateName();
+  data["interval_s"] = savedConfig.intervalS;
+  bool showValues = hasReading && lastReading.valid;
+  if (showValues) {
+    // Rounded to a tenth already; serialized() keeps 23.5 from being written as 23.5000001.
+    data["temperature_c"] = serialized(String(lastReading.temperature, 1));
+    data["humidity_pct"] = serialized(String(lastReading.humidity, 1));
+    data["temperature_range"] = rangeIndex(lastReading.temperature, 15, 25);
+    data["humidity_range"] = rangeIndex(lastReading.humidity, 40, 60);
+  } else {
+    data["temperature_c"] = nullptr;
+    data["humidity_pct"] = nullptr;
+    data["temperature_range"] = nullptr;
+    data["humidity_range"] = nullptr;
+  }
+  data["reading_ok"] = !hasReading || lastReading.valid;
+  if (hasReading) data["reading_age_s"] = (millis() - lastSensorRead) / 1000;
+  else data["reading_age_s"] = nullptr;
+  if (lastReadingTime) {
+    char clock[9];
+    strftime(clock, sizeof(clock), "%H:%M:%S", gmtime(&lastReadingTime));
+    data["reading_time"] = clock;
+  } else {
+    data["reading_time"] = nullptr;
+  }
+  String body;
+  serializeJson(data, body);
+  return body;
+}
+
+void handleData() {
+  server.send(200, "application/json", stationData());
+}
+
+// One server for both modes: "/" is the setup form in setup mode and the live page otherwise.
+void handleRoot() {
+  if (state == SETUP) {
+    handleConfigPage();
+  } else {
+    String page = FPSTR(STATUS_PAGE);
+    String data = stationData();
+    // A name containing "</script>" would otherwise end the script early.
+    data.replace("</", "<\\/");
+    page.replace("%INITIAL_DATA%", data);
+    server.send(200, "text/html", page);
+  }
+}
+
+void handleNotFound() {
+  if (state == SETUP) {
+    redirectToConfigPage();
+  } else {
+    server.send(404, "text/plain", "Not found. The station page is at /.");
+  }
+}
+
+// Started once, after the Wi-Fi is up: the server needs the network stack running.
+void startWebServer() {
+  static bool started = false;
+  if (started) return;
+  started = true;
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/data", HTTP_GET, handleData);
+  server.onNotFound(handleNotFound);
+  server.begin();
 }
 
 void announceTimeOnce() {
@@ -835,6 +1028,7 @@ void setup() {
 void loop() {
   handleButton();
   updateLeds();
+  server.handleClient();
   if (state == SETUP) {
     followSetup();
   } else {
