@@ -111,6 +111,7 @@ unsigned long lastSensorRead = 0;
 time_t lastReadingTime = 0;  // 0 while the clock is not set
 unsigned long lastScheduledMeasure = 0;
 unsigned long identifyUntil = 0;  // 0 means not identifying
+unsigned long shortPresses = 0;   // since the last restart, shown on the live page
 bool timeAnnounced = false;
 
 char stationId[13];  // Wi-Fi station MAC in lowercase hex: the station's permanent identity
@@ -210,13 +211,14 @@ const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   .strip span { white-space: nowrap; }
   #name { font-weight: 600; font-size: 1rem; }
   #location { color: var(--ink-soft); }
-  .state { display: inline-flex; align-items: center; gap: 0.55rem; }
-  .led { width: 0.6rem; height: 0.6rem; background: var(--ink); }
-  .led.pending { animation: slow 2s steps(1) infinite; }
-  .led.blocked { animation: flash 2s steps(1) infinite; }
-  .led.connecting { animation: slow 0.5s steps(1) infinite; }
-  @keyframes slow { 50% { opacity: 0; } }
-  @keyframes flash { 10% { opacity: 0; } }
+  .lights { display: inline-flex; gap: 1rem; }
+  .light { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--ink-soft); }
+  .light i { width: 0.7rem; height: 0.7rem; border-radius: 50%; border: 1px solid var(--line); }
+  .light.on { color: var(--ink); }
+  .light.on i { border-color: transparent; }
+  #light_hub.on i { background: #f2b134; box-shadow: 0 0 0.6rem #f2b134; }
+  #light_accepted.on i { background: #3fb950; box-shadow: 0 0 0.6rem #3fb950; }
+  #light_offline.on i { background: #e5484d; box-shadow: 0 0 0.6rem #e5484d; }
   .meta { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
   main { display: grid; grid-template-columns: 1fr 1fr; }
   .panel { position: relative; display: flex; flex-direction: column; justify-content: flex-end;
@@ -250,7 +252,6 @@ const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   }
   @media (prefers-reduced-motion: reduce) {
     body.ready .panel, body.ready .needle { transition: none; }
-    .led { animation: none !important; }
   }
 </style>
 </head>
@@ -258,7 +259,12 @@ const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 <header class="strip">
   <span id="name"></span>
   <span id="location" class="grow"></span>
-  <span class="state"><i class="led" id="led" aria-hidden="true"></i><span id="state"></span></span>
+  <span id="state"></span>
+  <span class="lights">
+    <span class="light" id="light_hub"><i aria-hidden="true"></i>Hub</span>
+    <span class="light" id="light_accepted"><i aria-hidden="true"></i>Accepted</span>
+    <span class="light" id="light_offline"><i aria-hidden="true"></i>Offline</span>
+  </span>
 </header>
 <main>
   <section class="panel" id="temperature">
@@ -276,6 +282,7 @@ const char STATUS_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 </main>
 <footer class="strip meta">
   <span id="reading" class="grow"></span>
+  <span id="presses"></span>
   <span id="interval"></span>
   <span id="station_id"></span>
 </footer>
@@ -289,11 +296,11 @@ const SCALES = {
     ranges: ["Below 40 %", "40 to 60 %", "60 % and above"] },
 };
 const STATES = {
-  connecting: ["connecting", "Connecting to the hub"],
-  pending: ["pending", "Waiting for the hub to accept it"],
-  accepted: ["", "Accepted, readings sent to the hub"],
-  refused: ["blocked", "Refused by the hub, nothing sent"],
-  suspended: ["blocked", "Suspended by the hub, nothing sent"],
+  connecting: "Connecting to the hub",
+  pending: "Waiting for the hub to accept it",
+  accepted: "Readings sent to the hub",
+  refused: "Refused by the hub, nothing sent",
+  suspended: "Suspended by the hub, nothing sent",
 };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const $ = (id) => document.getElementById(id);
@@ -354,14 +361,20 @@ function showAge() {
   element.textContent = (reading.data.reading_ok ? "Read " : "Failed read ") + age + " s ago" + clock;
 }
 
+function setLights(hub, accepted) {
+  $("light_hub").classList.toggle("on", hub);
+  $("light_accepted").classList.toggle("on", hub && accepted);
+  $("light_offline").classList.toggle("on", !hub);
+}
+
 function render(data) {
   reading = { data, at: Date.now() };
   document.body.classList.remove("lost");
   $("name").textContent = data.name;
   $("location").textContent = data.location;
-  const [ledClass, stateText] = STATES[data.state];
-  $("led").className = "led " + ledClass;
-  $("state").textContent = stateText;
+  $("state").textContent = STATES[data.state];
+  setLights(data.hub_connected, data.state === "accepted");
+  $("presses").textContent = "Button pressed " + data.button_presses + (data.button_presses === 1 ? " time" : " times");
   $("interval").textContent = "Every " + data.interval_s + " s";
   $("station_id").textContent = data.station_id;
   const failed = !data.reading_ok;
@@ -375,6 +388,7 @@ async function refresh() {
     render(await (await fetch("/data")).json());
   } catch (error) {
     document.body.classList.add("lost");
+    setLights(false, false);
     $("state").textContent = "Station not answering, retrying";
   }
 }
@@ -477,6 +491,7 @@ void measure() {
 }
 
 void onShortPress() {
+  shortPresses++;
   if (state == SETUP) {
     Serial.println("Short press: no measurement while the setup page is open.");
     return;
@@ -1021,6 +1036,8 @@ String stationData() {
   data["location"] = savedConfig.location;
   data["state"] = stateName();
   data["interval_s"] = savedConfig.intervalS;
+  data["hub_connected"] = mqtt.connected();
+  data["button_presses"] = shortPresses;
   bool showValues = hasReading && lastReading.valid;
   if (showValues) {
     // Rounded to a tenth already; serialized() keeps 23.5 from being written as 23.5000001.
